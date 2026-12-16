@@ -217,10 +217,41 @@
 
 <script>
 const DASHBOARD_DATA = __PLAYERS_JSON__;
-const LATEST_RESULTS = Array.isArray(DASHBOARD_DATA) ? [] : (DASHBOARD_DATA.latest_results || []);
-const UPCOMING_FIXTURES = Array.isArray(DASHBOARD_DATA) ? [] : (DASHBOARD_DATA.upcoming_fixtures || []);
-const LADDERS = Array.isArray(DASHBOARD_DATA) ? [] : (DASHBOARD_DATA.ladders || []);
-const GAME_CHECK = Array.isArray(DASHBOARD_DATA) ? [] : (DASHBOARD_DATA.game_check || []);
+// ---------- team order & hidden comps ----------
+// Saturday men's 1st XI down to the lowest XI, then the Sunday men's sides,
+// then the women's sides. The men's T20 knock-out isn't shown on this page
+// (its games still count towards player stats on the Milestone Tracker).
+function isHiddenComp(grade){
+  const g = (grade || '').toLowerCase();
+  return g.includes('t20') && !g.includes('women');
+}
+function teamOrder(team, grade){
+  const g = (grade || '').toLowerCase();
+  const t = (team || '');
+  const group = g.includes('women') ? 2 : (g.includes('sunday') || /\(S\d+\)/i.test(t)) ? 1 : 0;
+  const m = t.match(/\(S?(\d+)\)/i);
+  return [group, m ? parseInt(m[1], 10) : 99];
+}
+function byTeam(getTeam, getGrade, getDate){
+  return (a, b) => {
+    const x = teamOrder(getTeam(a), getGrade(a)), y = teamOrder(getTeam(b), getGrade(b));
+    if (x[0] !== y[0]) return x[0] - y[0];
+    if (x[1] !== y[1]) return x[1] - y[1];
+    return getDate ? String(getDate(a) || '').localeCompare(String(getDate(b) || '')) : 0;
+  };
+}
+function ladderTeam(l){
+  const r = (l.rows || []).find(r => r.is_bonbeach);
+  return r ? r.team : '';
+}
+const RAW = Array.isArray(DASHBOARD_DATA) ? {} : DASHBOARD_DATA;
+const LATEST_RESULTS = (RAW.latest_results || []).filter(r => !isHiddenComp(r.grade))
+  .sort(byTeam(r => r.bonbeach_team, r => r.grade));
+const UPCOMING_FIXTURES = (RAW.upcoming_fixtures || []).filter(f => !isHiddenComp(f.grade))
+  .sort(byTeam(f => f.bonbeach_team, f => f.grade, f => f.date));
+const LADDERS = (RAW.ladders || []).filter(l => !isHiddenComp(l.grade_name))
+  .sort(byTeam(ladderTeam, l => l.grade_name));
+const GAME_CHECK = (RAW.game_check || []).filter(r => !isHiddenComp(r.grade));
 
 document.getElementById('lastUpdated').textContent = 'Updated __LAST_UPDATED__';
 
