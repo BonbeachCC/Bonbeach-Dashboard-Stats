@@ -269,6 +269,10 @@ document.getElementById('laddersSub').textContent = LADDERS.length
   ? `${LADDERS.length} grade${LADDERS.length===1?'':'s'}`
   : '';
 
+function ladderUsesNrr(l){
+  const rows = l.rows || [];
+  return rows.some(r => r.nrr !== null && r.nrr !== undefined) && !rows.some(r => r.percentage !== null && r.percentage !== undefined);
+}
 function ladderCell(v){
   return (v===null || v===undefined) ? '—' : v;
 }
@@ -284,7 +288,7 @@ function renderLadders(){
       <h3>${l.grade_name || 'Grade'}</h3>
       <div class="table-wrap"><div class="scroll-x">
         <table>
-          <thead><tr><th>#</th><th>Team</th><th>P</th><th>W</th><th>L</th><th>D</th><th>Pts</th><th>%</th></tr></thead>
+          <thead><tr><th>#</th><th>Team</th><th>P</th><th>W</th><th>L</th><th>D</th><th>Pts</th><th>${ladderUsesNrr(l) ? 'NRR' : '%'}</th></tr></thead>
           <tbody>
             ${(l.rows || []).map(r => `
               <tr class="${r.is_bonbeach ? 'bb-row' : ''}">
@@ -295,7 +299,7 @@ function renderLadders(){
                 <td class="num">${ladderCell(r.lost)}</td>
                 <td class="num">${ladderCell(r.drawn)}</td>
                 <td class="num">${ladderCell(r.points)}</td>
-                <td class="num">${ladderCell(r.percentage)}</td>
+                <td class="num">${ladderCell(ladderUsesNrr(l) ? r.nrr : r.percentage)}</td>
               </tr>
             `).join('')}
           </tbody>

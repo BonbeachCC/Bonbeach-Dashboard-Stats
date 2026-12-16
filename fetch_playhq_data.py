@@ -367,6 +367,26 @@ def _find_ladder_rows(ladder_data):
     return rows
 
 
+def _find_ladder_header_keys(node, depth=0):
+    """The ladder's column keys, in order, e.g. ["played", "competitionPoints", ...]."""
+    if depth > 6:
+        return None
+    if isinstance(node, dict):
+        hdrs = node.get("headers")
+        if isinstance(hdrs, list) and hdrs and all(isinstance(h, dict) and h.get("key") for h in hdrs):
+            return [h["key"] for h in hdrs]
+        for v in node.values():
+            found = _find_ladder_header_keys(v, depth + 1)
+            if found:
+                return found
+    elif isinstance(node, list):
+        for v in node:
+            found = _find_ladder_header_keys(v, depth + 1)
+            if found:
+                return found
+    return None
+
+
 def _ladder_row_team_id_name(row, all_team_names=None):
     team = row.get("team")
     if isinstance(team, dict):
@@ -387,6 +407,7 @@ def _ladder_row_stats(row):
         "drawn": ("drawn", "tied"),
         "points": ("competitionPoints", "points"),
         "percentage": ("percentage", "pointsAverage"),
+        "nrr": ("netRunRate",),
         "ranking": ("ranking", "rank", "position"),
     }
     stats = {}
@@ -411,6 +432,18 @@ def extract_ladder(ladder_data, grade_id, grade_name, bonbeach_team_ids, all_tea
         rows = _find_ladder_rows(ladder_data)
         if not rows:
             return None
+        # Confirmed live (16 Dec 2026): each standing's stats are a bare
+        # "values" list lining up with a separate "headers" list of
+        # {"key": "played"...}. Zip them into named fields.
+        header_keys = _find_ladder_header_keys(ladder_data)
+        if header_keys:
+            named = []
+            for row in rows:
+                vals = row.get("values")
+                if isinstance(vals, list) and len(vals) == len(header_keys):
+                    row = {**dict(zip(header_keys, vals)), **row}
+                named.append(row)
+            rows = named
         out_rows = []
         for i, row in enumerate(rows):
             team_id, team_name = _ladder_row_team_id_name(row, all_team_names)
@@ -425,6 +458,7 @@ def extract_ladder(ladder_data, grade_id, grade_name, bonbeach_team_ids, all_tea
                 "drawn": stats.get("drawn"),
                 "points": stats.get("points"),
                 "percentage": stats.get("percentage"),
+                "nrr": stats.get("nrr"),
             })
         return {"grade_id": grade_id, "grade_name": grade_name, "rows": out_rows}
     except Exception as e:
