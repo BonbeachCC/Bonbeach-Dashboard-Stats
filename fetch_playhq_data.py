@@ -262,11 +262,35 @@ def get_grade_fixture(grade_id):
 # first guess is wrong, the next log paste shows exactly what to fix,
 # without the ladder feature ever being able to break the rest of the run.
 
+# The original /v2/grades/{id}/ladders path never returned anything (no
+# ladder ever reached the site, and no ladder diagnostic was ever dumped —
+# i.e. every call failed before any data came back). PlayHQ has used a few
+# different paths for this over time, so try each in turn and remember the
+# first one that works for the rest of the run.
+_LADDER_PATHS = (
+    "/v2/grades/{id}/ladder",
+    "/v1/grades/{id}/ladder",
+    "/v2/grades/{id}/ladders",
+    "/v1/grades/{id}/ladders",
+)
+_working_ladder_path = None
+_ladder_attempts_logged = False
+
+
 def get_grade_ladder(grade_id):
-    data = api_get(f"/v2/grades/{grade_id}/ladders")
-    if not data:
-        return None
-    return data
+    global _working_ladder_path, _ladder_attempts_logged
+    paths = [_working_ladder_path] if _working_ladder_path else list(_LADDER_PATHS)
+    tried = []
+    for p in paths:
+        data = api_get(p.format(id=grade_id))
+        tried.append(f"{p} -> {'OK' if data else 'no data'}")
+        if data:
+            _working_ladder_path = p
+            return data
+    if not _ladder_attempts_logged:
+        _ladder_attempts_logged = True
+        _DIAGNOSTICS.append({"label": f"ladder endpoints tried (grade {grade_id})", "raw": "\n".join(tried)})
+    return None
 
 
 _debug_dumped_raw_ladder = False
@@ -320,6 +344,26 @@ def _find_ladder_rows(ladder_data):
         ):
             # `item` itself already looks like one row, not a wrapper.
             rows.append(item)
+    if not rows:
+        # Rows nested deeper than expected (e.g. {"ladders": [{"standings":
+        # [...]}]}) — take the first list anywhere whose entries each name a team.
+        def hunt(node, depth=0):
+            if depth > 6:
+                return []
+            if isinstance(node, list):
+                if node and all(isinstance(x, dict) and x.get("team") for x in node):
+                    return node
+                for x in node:
+                    found = hunt(x, depth + 1)
+                    if found:
+                        return found
+            elif isinstance(node, dict):
+                for v in node.values():
+                    found = hunt(v, depth + 1)
+                    if found:
+                        return found
+            return []
+        rows = list(hunt(ladder_data))
     return rows
 
 
@@ -443,7 +487,74 @@ def _venue_name(game):
     NOT always a single dict the way earlier games assumed — the exact same
     kind of surprise that once broke competitor extraction, just on a
     different field."""
-    return _as_dict(game.get("venue")).get("name")
+    name = _as_dict(game.get("venue")).get("name")
+    return name or _find_venue_name(game)
+
+
+def _find_venue_name(obj, depth=0):
+    """Hunt through any PlayHQ response (game, summary…) for a venue name.
+    The games-list endpoint only carries a bare playingSurfaceId — no name —
+    which is why every venue on the site was blank. The game summary is
+    expected to carry the full venue; its exact shape isn't confirmed yet,
+    so look for a 'venue' dict (plus its playing surface / oval name)
+    anywhere in the response rather than at one fixed path."""
+    if depth > 6:
+        return None
+    if isinstance(obj, list):
+        for item in obj:
+            found = _find_venue_name(item, depth + 1)
+            if found:
+                return found
+        return None
+    if not isinstance(obj, dict):
+        return None
+    venue = obj.get("venue")
+    venue = _as_dict(venue) if venue else {}
+    vname = venue.get("name")
+    if vname:
+        surface = _as_dict(venue.get("playingSurface") or obj.get("playingSurface") or {})
+        sname = surface.get("name")
+        if sname and sname.strip().lower() not in vname.strip().lower():
+            return f"{vname} – {sname}"
+        return vname
+    for key, val in obj.items():
+        if isinstance(val, (dict, list)) and key not in ("teams", "periods", "statistics"):
+            found = _find_venue_name(val, depth + 1)
+            if found:
+                return found
+    return None
+
+
+_venue_cache = {}
+_venue_summary_dumped = False
+
+
+def lookup_venue(game_id):
+    """Venue name for one game, via its summary (one extra API call, cached).
+    Only used for the handful of games actually shown on the site. Dumps the
+    summary's shape once into diagnostics if no venue can be found, so the
+    next run's page data shows where PlayHQ really keeps it."""
+    global _venue_summary_dumped
+    if not game_id:
+        return None
+    if game_id in _venue_cache:
+        return _venue_cache[game_id]
+    name = None
+    summary = get_game_summary(game_id)
+    time.sleep(REQUEST_DELAY_SECONDS)
+    if summary:
+        name = _find_venue_name(summary)
+        if not name and not _venue_summary_dumped:
+            _venue_summary_dumped = True
+            try:
+                dumped = json.dumps(summary, indent=2, default=str)
+                if len(dumped) > 4000:
+                    dumped = dumped[:4000] + "\n... (truncated)"
+                _DIAGNOSTICS.append({"label": f"summary with no venue (game {game_id})", "raw": dumped})
+            except Exception:
+                pass
+    _venue_cache[game_id] = name
+    return name
 
 
 try:
@@ -679,6 +790,31 @@ def _competitor_outcome(c):
     return None
 
 
+def _forfeit_note(c):
+    raw = str((c or {}).get("outcome") or "").upper()
+    return "Forfeit" if "FORFEIT" in raw else None
+
+
+# Game statuses that mean the match is over without a normal result. PlayHQ
+# still lists these in a team's results, so the site should too — before
+# this, an abandoned or washed-out game simply vanished, and the team's
+# PREVIOUS game showed as its "latest result" instead.
+_NO_RESULT_STATUS_LABELS = (
+    ("WASH", "Washed out"),
+    ("ABANDON", "Abandoned"),
+    ("CANCEL", "Cancelled"),
+    ("FORFEIT", "Forfeit"),
+)
+
+
+def no_result_label(status):
+    status = str(status or "").upper()
+    for hint, label in _NO_RESULT_STATUS_LABELS:
+        if hint in status:
+            return label
+    return None
+
+
 def extract_match_result(game, bonbeach_team_ids, bonbeach_team_names, bonbeach_grade_names, all_team_names=None):
     """Best-effort result for one FINAL game already known to involve
     Bonbeach. Returns None (game just doesn't show up in Latest Results)
@@ -713,8 +849,16 @@ def extract_match_result(game, bonbeach_team_ids, bonbeach_team_names, bonbeach_
             "opponent_score": _team_score_display(game, opp.get("id"), opp),
             "opponent_innings": _team_innings(game, opp.get("id")),
             "result": _competitor_outcome(bb),
+            "result_note": _forfeit_note(bb),
             "venue": _venue_name(game),
+            "status": game.get("status"),
+            "url": game.get("url"),
         }
+        status_label = no_result_label(game.get("status"))
+        if status_label and status_label != "Forfeit":
+            # Abandoned / washed out / cancelled — PlayHQ's per-team outcome
+            # just repeats the status, so say it plainly instead.
+            result["result"] = status_label
 
         # Dump the first real game that came out with no outcome / no score, so
         # one log paste shows exactly where PlayHQ keeps them for that kind of game.
@@ -802,6 +946,73 @@ def extract_fixture(game, bonbeach_team_ids, bonbeach_team_names, bonbeach_grade
     except Exception as e:
         print(f"    WARNING: couldn't extract a fixture for game {game.get('id')}: {e}")
         return None
+
+
+def build_game_check(game, season_id, bonbeach_team_ids, bonbeach_team_names, bonbeach_grade_names, all_team_names=None):
+    """One row of the "Game check" list: what PlayHQ itself says about a
+    Bonbeach game (status, scores, outcome, link), independent of whether the
+    site chooses to show it. Problems get flagged in main() once we know
+    what the site is showing."""
+    bb, opp = None, None
+    for c in _get_competitors(game):
+        if c.get("id") in bonbeach_team_ids and bb is None:
+            bb = c
+        else:
+            opp = c
+    date, tm = _match_start_date_time(game)
+    status = str(game.get("status") or "")
+    row = {
+        "game_id": game.get("id"),
+        "_season_id": season_id,
+        "date": date,
+        "time": tm,
+        "bonbeach_team": bonbeach_team_names.get((bb or {}).get("id"), "Bonbeach"),
+        "grade": bonbeach_grade_names.get((bb or {}).get("id")),
+        "round": game.get("_round_name"),
+        "opponent": _competitor_name(opp, all_team_names) if opp else "TBC",
+        "status": status,
+        "result": None,
+        "result_note": None,
+        "bonbeach_score": None,
+        "opponent_score": None,
+        "url": game.get("url"),
+    }
+    if bb:
+        row["result"] = no_result_label(status) if (no_result_label(status) and no_result_label(status) != "Forfeit") else _competitor_outcome(bb)
+        row["result_note"] = _forfeit_note(bb)
+        row["bonbeach_score"] = _team_score_display(game, bb.get("id"), bb)
+        if opp:
+            row["opponent_score"] = _team_score_display(game, opp.get("id"), opp)
+    return row
+
+
+def flag_game_check(row, run_date, shown_results, shown_fixtures):
+    """Add `on_site` (where this game appears on the site, if at all) and
+    `issues` (anything that would make the site disagree with PlayHQ)."""
+    gid = row.get("game_id")
+    status = (row.get("status") or "").upper()
+    issues = []
+    if gid in shown_results:
+        row["on_site"] = "Latest result"
+    elif gid in shown_fixtures:
+        row["on_site"] = "Next game"
+    else:
+        row["on_site"] = None
+    if not row.get("date"):
+        issues.append("No date in PlayHQ")
+    if row.get("opponent") in ("Opponent", "TBC"):
+        issues.append("Opponent name not found")
+    if status == "FINAL":
+        if not row.get("result"):
+            issues.append("Final, but no win/loss recorded in PlayHQ")
+        if not row.get("bonbeach_score") and not row.get("result_note"):
+            issues.append("Final, but no score recorded in PlayHQ")
+    elif "POSTPONE" in status:
+        issues.append("Postponed — waiting on a new date in PlayHQ")
+    elif not no_result_label(status) and row.get("date") and row["date"] < run_date:
+        issues.append(f"Date has passed but PlayHQ still has it as {status or 'not played'} — scores not finalised yet")
+    row["issues"] = issues
+    return row
 
 
 def compute_full_grade_schedule(games, team_id, all_team_names=None):
@@ -1424,6 +1635,7 @@ def main():
     # scoped to just this, so old seasons never show up there again once a
     # new one starts — no need to hand-maintain a season name/year anywhere.
     all_ladders = []  # one entry per grade Bonbeach plays in, current season only
+    all_game_checks = []  # every Bonbeach game seen, for the "Game check" list
 
     for season in seasons:
         season_id = season.get("id")
@@ -1465,6 +1677,25 @@ def main():
 
             for g in relevant_games:
                 game_id = g.get("id")
+
+                try:
+                    all_game_checks.append(build_game_check(g, season_id, bonbeach_team_ids, bonbeach_team_names, bonbeach_grade_names, all_team_names))
+                except Exception as e:
+                    print(f"    WARNING: couldn't build game check for {game_id}: {e}")
+
+                g_date, _ = _match_start_date_time(g)
+                if (g.get("status") != "FINAL" and no_result_label(g.get("status"))
+                        and g_date and g_date <= run_date):
+                    # Abandoned / washed out / cancelled / forfeited and already
+                    # past — PlayHQ lists it as this team's result, so do too.
+                    # No stats to count, so nothing else to do with it.
+                    if game_id not in games_seen:
+                        games_seen.add(game_id)
+                        mr = extract_match_result(g, bonbeach_team_ids, bonbeach_team_names, bonbeach_grade_names, all_team_names)
+                        if mr:
+                            mr["_season_id"] = season_id
+                            all_results.append(mr)
+                    continue
 
                 if g.get("status") != "FINAL":
                     # Not played yet (or in progress) — this is fixture territory,
@@ -1605,6 +1836,8 @@ def main():
             time.sleep(REQUEST_DELAY_SECONDS)
             if summ:
                 r["top_batters"], r["top_bowlers"] = top_performances(summ, r.get("team_id"))
+                if not r.get("venue"):
+                    r["venue"] = _find_venue_name(summ)
         except Exception as e:
             print(f"    WARNING: couldn't get top performers for game {r.get('game_id')}: {e}")
 
@@ -1625,6 +1858,33 @@ def main():
     upcoming_fixtures = [f for _, f in soonest_per_team.values()]
     upcoming_fixtures.sort(key=lambda f: (f.get("date") or "9999-99-99", f.get("time") or ""))
     upcoming_fixtures = upcoming_fixtures[:MAX_FIXTURES_SHOWN]
+    for f in upcoming_fixtures:
+        if not f.get("venue"):
+            try:
+                f["venue"] = lookup_venue(f.get("game_id"))
+            except Exception as e:
+                print(f"    WARNING: couldn't look up venue for game {f.get('game_id')}: {e}")
+
+    # Game check: every current-season Bonbeach game, what PlayHQ says about
+    # it, where (if anywhere) it shows on the site, and anything that doesn't
+    # line up. Newest first.
+    shown_result_ids = {r.get("game_id") for r in latest_results}
+    shown_fixture_ids = {f.get("game_id") for f in upcoming_fixtures}
+    seen_check_ids = set()
+    game_check = []
+    for row in all_game_checks:
+        if row.get("game_id") in seen_check_ids:
+            continue
+        seen_check_ids.add(row.get("game_id"))
+        if current_season_ids and row.get("_season_id") not in current_season_ids:
+            continue
+        row.pop("_season_id", None)
+        game_check.append(flag_game_check(row, run_date, shown_result_ids, shown_fixture_ids))
+    game_check.sort(key=lambda r: (r.get("date") or "", r.get("time") or ""), reverse=True)
+    flagged = [r for r in game_check if r["issues"]]
+    print(f"Game check: {len(game_check)} Bonbeach games this season, {len(flagged)} flagged.")
+    for r in flagged:
+        print(f"  {r.get('date')} {r.get('bonbeach_team')} vs {r.get('opponent')}: {'; '.join(r['issues'])}")
 
     dashboard_payload = {
         "players": output,
@@ -1632,6 +1892,7 @@ def main():
         "latest_results": latest_results,
         "upcoming_fixtures": upcoming_fixtures,
         "ladders": all_ladders,
+        "game_check": game_check,
         "diagnostics": _DIAGNOSTICS,  # raw PlayHQ samples, never displayed — for debugging only
     }
 
