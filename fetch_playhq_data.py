@@ -124,6 +124,9 @@ START_TOTALS_FILE = "baseline/start_totals.json"
 START_GAME_IDS_FILE = "baseline/start_game_ids.json"
 GAME_STATS_FILE = "baseline/game_stats.json"
 GAME_REFRESH_DAYS = 28
+# Games on or before this date are already inside start_totals (the 25 Aug
+# 2026 export), whatever their status — only games after it are recounted.
+START_DATE = "2026-08-25"
 
 # Permanent, ever-growing log of every milestone ever reached (one entry per
 # player/type/value, added the run it was first crossed). Unlike the baseline
@@ -1806,7 +1809,8 @@ def main():
                 # Player stats: every game since the starting point, recounted.
                 g_status = str(g.get("status") or "").upper()
                 counts = g_status == "FINAL" or (no_result_label(g_status) and g_date and g_date <= run_date)
-                if counts and game_id not in start_game_ids and game_id not in stats_seen:
+                if (counts and g_date and g_date > START_DATE
+                        and game_id not in start_game_ids and game_id not in stats_seen):
                     stats_seen.add(game_id)
                     stored = game_stats.get(game_id)
                     if (stored is None or stored.get("status") != g_status
@@ -1885,7 +1889,7 @@ def main():
     import copy
     totals = copy.deepcopy(start_totals)
     for gid, gs in sorted(game_stats.items(), key=lambda kv: kv[1].get("date") or ""):
-        if gid in start_game_ids:
+        if gid in start_game_ids or not gs.get("date") or gs["date"] <= START_DATE:
             continue
         totals = merge_into_baseline(totals, contributions_as_delta(gs.get("players") or {}, gid, gs.get("date")))
 
