@@ -134,11 +134,24 @@
   tbody tr.bb-row td.name-cell{color:var(--red-glow);}
   td.num{font-family:'Roboto Mono',monospace;color:#D8D8D5;text-align:center;}
 
+  .gc-filter{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;}
+  .gc-filter button{background:var(--panel);color:var(--steel);border:1px solid var(--line);border-radius:999px;padding:6px 14px;font:600 12px 'Inter',sans-serif;cursor:pointer;}
+  .gc-filter button.on{color:var(--white);border-color:var(--red);background:rgba(223,62,70,0.12);}
+  .gc-row{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:11px 14px;margin-bottom:8px;}
+  .gc-row.flag{border-color:var(--red);}
+  .gc-top{display:flex;justify-content:space-between;gap:10px;align-items:baseline;}
+  .gc-tag{font-size:10.5px;color:var(--steel);white-space:nowrap;}
+  .gc-tag.on{color:var(--amber);}
+  .gc-issue{color:var(--red-glow);font-size:12px;margin-top:5px;}
+  .gc-row a{color:var(--steel);font-size:12px;}
   footer{text-align:center;color:var(--steel);font-size:12px;padding-top:20px;}
   footer b{color:var(--white);}
 
   @media(max-width:640px){
     .brand h1{font-size:26px;}
+    .ladder-block table{min-width:0;}
+    .ladder-block thead th,.ladder-block tbody td{padding:8px 5px;font-size:12px;}
+    .ladder-block td.name-cell{white-space:normal;}
   }
 </style>
 </head>
@@ -184,6 +197,18 @@
     <div id="resultsList"></div>
   </section>
 
+  <section>
+    <div class="sec-head">
+      <h2>🔎 Game Check</h2>
+      <div class="sub" id="gcSub"></div>
+    </div>
+    <div class="gc-filter">
+      <button id="gcFlagged" class="on">Needs checking</button>
+      <button id="gcAll">All games this season</button>
+    </div>
+    <div id="gcList"></div>
+  </section>
+
   <footer>
     <b>Bonbeach Cricket Club</b> — data via PlayHQ. Updated automatically every day.
   </footer>
@@ -195,6 +220,7 @@ const DASHBOARD_DATA = __PLAYERS_JSON__;
 const LATEST_RESULTS = Array.isArray(DASHBOARD_DATA) ? [] : (DASHBOARD_DATA.latest_results || []);
 const UPCOMING_FIXTURES = Array.isArray(DASHBOARD_DATA) ? [] : (DASHBOARD_DATA.upcoming_fixtures || []);
 const LADDERS = Array.isArray(DASHBOARD_DATA) ? [] : (DASHBOARD_DATA.ladders || []);
+const GAME_CHECK = Array.isArray(DASHBOARD_DATA) ? [] : (DASHBOARD_DATA.game_check || []);
 
 document.getElementById('lastUpdated').textContent = 'Updated __LAST_UPDATED__';
 
@@ -246,6 +272,10 @@ document.getElementById('laddersSub').textContent = LADDERS.length
   ? `${LADDERS.length} grade${LADDERS.length===1?'':'s'}`
   : '';
 
+function ladderUsesNrr(l){
+  const rows = l.rows || [];
+  return rows.some(r => r.nrr !== null && r.nrr !== undefined) && !rows.some(r => r.percentage !== null && r.percentage !== undefined);
+}
 function ladderCell(v){
   return (v===null || v===undefined) ? '—' : v;
 }
@@ -261,7 +291,7 @@ function renderLadders(){
       <h3>${l.grade_name || 'Grade'}</h3>
       <div class="table-wrap"><div class="scroll-x">
         <table>
-          <thead><tr><th>#</th><th>Team</th><th>P</th><th>W</th><th>L</th><th>D</th><th>Pts</th><th>%</th></tr></thead>
+          <thead><tr><th>#</th><th>Team</th><th>P</th><th>W</th><th>L</th><th>D</th><th>Pts</th><th>${ladderUsesNrr(l) ? 'NRR' : '%'}</th></tr></thead>
           <tbody>
             ${(l.rows || []).map(r => `
               <tr class="${r.is_bonbeach ? 'bb-row' : ''}">
@@ -272,7 +302,7 @@ function renderLadders(){
                 <td class="num">${ladderCell(r.lost)}</td>
                 <td class="num">${ladderCell(r.drawn)}</td>
                 <td class="num">${ladderCell(r.points)}</td>
-                <td class="num">${ladderCell(r.percentage)}</td>
+                <td class="num">${ladderCell(ladderUsesNrr(l) ? r.nrr : r.percentage)}</td>
               </tr>
             `).join('')}
           </tbody>
@@ -294,7 +324,8 @@ function resultClass(r){
   return 'other';
 }
 function resultLabel(r){
-  return r.result || 'Result TBC';
+  if(!r.result) return 'Result TBC';
+  return r.result_note && r.result_note !== r.result ? `${r.result} (${r.result_note.toLowerCase()})` : r.result;
 }
 function formatResultDate(iso){
   if(!iso) return '';
@@ -314,12 +345,50 @@ function renderResults(){
       <div>
         <div class="result-meta">${[r.bonbeach_team, r.grade, r.round].filter(Boolean).join(' · ')}${r.date ? ' — ' + formatResultDate(r.date) : ''}</div>
         <div class="result-teams">Bonbeach${r.bonbeach_score ? `<span class="score">${r.bonbeach_score}</span>` : ''}<span class="vs">vs</span>${r.opponent}${r.opponent_score ? `<span class="score">${r.opponent_score}</span>` : ''}</div>
+        ${r.venue ? `<div class="fixture-venue">📍 ${r.venue}</div>` : ''}
       </div>
       <div class="result-badge ${resultClass(r)}">${resultLabel(r)}</div>
     </div>
   `).join('');
 }
 renderResults();
+
+// ---------- game check ----------
+// Every Bonbeach game this season as PlayHQ has it, with a link to the
+// PlayHQ page, so anything that looks wrong can be checked game by game.
+let gcShowAll = false;
+function gcScore(r){
+  if(!r.bonbeach_score && !r.opponent_score) return '';
+  return ` <span class="gc-tag">${r.bonbeach_score || '–'} v ${r.opponent_score || '–'}</span>`;
+}
+function renderGameCheck(){
+  const flagged = GAME_CHECK.filter(r => (r.issues || []).length);
+  document.getElementById('gcSub').textContent =
+    `${GAME_CHECK.length} games this season · ${flagged.length} need checking`;
+  document.getElementById('gcFlagged').classList.toggle('on', !gcShowAll);
+  document.getElementById('gcAll').classList.toggle('on', gcShowAll);
+  const rows = gcShowAll ? GAME_CHECK : flagged;
+  const el = document.getElementById('gcList');
+  if(!rows.length){
+    el.innerHTML = `<div class="empty-note">${GAME_CHECK.length ? 'Every game matches PlayHQ — nothing needs checking.' : 'No games found for this season yet.'}</div>`;
+    return;
+  }
+  el.innerHTML = rows.map(r => `
+    <div class="gc-row ${(r.issues||[]).length ? 'flag' : ''}">
+      <div class="gc-top">
+        <div class="result-meta">${[r.bonbeach_team, r.grade, r.round].filter(Boolean).join(' · ')}${r.date ? ' — ' + formatResultDate(r.date) : ''}</div>
+        <div class="gc-tag ${r.on_site ? 'on' : ''}">${r.on_site || 'Not shown above'}</div>
+      </div>
+      <div class="fixture-teams" style="font-size:14px">Bonbeach<span class="vs">vs</span>${r.opponent}${gcScore(r)}</div>
+      <div class="gc-tag">PlayHQ status: ${r.status || '—'}${r.result && r.result.toUpperCase() !== String(r.status||'').toUpperCase() ? ' · ' + resultLabel(r) : ''}</div>
+      ${(r.issues||[]).map(i => `<div class="gc-issue">⚠️ ${i}</div>`).join('')}
+      ${r.url ? `<a href="${r.url}" target="_blank" rel="noopener">Open on PlayHQ ↗</a>` : ''}
+    </div>
+  `).join('');
+}
+document.getElementById('gcFlagged').onclick = () => { gcShowAll = false; renderGameCheck(); };
+document.getElementById('gcAll').onclick = () => { gcShowAll = true; renderGameCheck(); };
+renderGameCheck();
 </script>
 </body>
 </html>
