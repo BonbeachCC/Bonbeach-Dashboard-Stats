@@ -1817,11 +1817,15 @@ def main():
                             or (g_date or "") >= refresh_from):
                         summary = get_game_summary(game_id)
                         time.sleep(REQUEST_DELAY_SECONDS)
-                        if summary:
+                        contribs = game_contributions(summary, bonbeach_team_ids, g_date, game_id, True) if summary else None
+                        # Never swap a stored game's players for an empty list —
+                        # a half-loaded scorecard from PlayHQ shouldn't wipe
+                        # out games people genuinely played.
+                        if contribs or (summary and stored is None):
                             game_stats[game_id] = {
                                 "date": g_date,
                                 "status": g_status,
-                                "players": game_contributions(summary, bonbeach_team_ids, g_date, game_id, True),
+                                "players": contribs or {},
                             }
                             games_new_ids.add(game_id)
                             games_processed += 1
@@ -1921,6 +1925,23 @@ def main():
             print(f"  {e['player']} — {e['value']:,} {e['type']}")
     milestones_log.extend(new_milestone_events)
     milestones_reached_display = recent_milestones(milestones_log, run_date)
+
+    # Safety net: if PlayHQ handed back no Bonbeach games at all, something's
+    # wrong on their end (outage, API change, expired key) — stop here WITHOUT
+    # writing anything, so the site keeps showing yesterday's data rather than
+    # going blank. The workflow retries, and GitHub emails the repo owner if
+    # every attempt fails.
+    if not all_game_checks:
+        print("ERROR: PlayHQ returned no Bonbeach games at all — not updating the site this run.")
+        sys.exit(1)
+
+    # Off-season (no games still to play in any season): treat the season
+    # with the most recent game as "current", so the page keeps showing last
+    # season's final results and game list rather than every season at once.
+    if not current_season_ids:
+        latest = max(all_game_checks, key=lambda r: r.get("date") or "")
+        if latest.get("_season_id"):
+            current_season_ids.add(latest["_season_id"])
 
     # De-dupe (a game could in principle be seen twice if it spans grades data
     # oddly), keep only results from the CURRENT season (the one with
