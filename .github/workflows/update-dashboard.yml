@@ -1,45 +1,109 @@
 name: Update Bonbeach Milestone Dashboard
 
-# Runs automatically once a day, and can also be triggered manually from the
-# Actions tab (Run workflow button) or via `gh workflow run`.
+# Rebuilds the site from PlayHQ twice a day, and can also be started by hand
+# from the Actions tab (Run workflow button).
+#
+# Built to keep going unattended:
+#   - Runs twice a day, at odd minutes. GitHub delays (and sometimes skips)
+#     scheduled jobs set for exactly on the hour, so off-minute times are far
+#     more reliable, and a second daily run covers any skipped one.
+#   - The PlayHQ fetch is retried up to 3 times, 5 minutes apart, to ride
+#     out short PlayHQ or network outages.
+#   - If PlayHQ sends back nothing usable, the script stops without saving,
+#     so the site keeps yesterday's data instead of going blank. GitHub emails
+#     the repo owner when a run fails.
+#   - GitHub switches off scheduled jobs in a repo with no activity for 60
+#     days (this would happen every off-season). A small heartbeat file is
+#     committed whenever the repo has been quiet for 30 days, so that never
+#     happens.
+#   - Commits are made with plain git (no third-party action to break), and
+#     only one run can happen at a time.
 on:
   schedule:
-    # 20:00 UTC = 6am AEST / 7am AEDT (Melbourne). GitHub cron is fixed UTC
-    # and doesn't shift for daylight saving, so this drifts by an hour
-    # across the DST changeover — adjust here if you want it pinned exactly.
-    - cron: "0 20 * * *"
+    # GitHub cron is fixed UTC (no daylight saving). Melbourne times:
+    # 19:23 UTC = 6:23am AEDT (summer) / 5:23am AEST (winter)
+    # 09:47 UTC = 8:47pm AEDT (summer) / 7:47pm AEST (winter)
+    - cron: "23 19 * * *"
+    - cron: "47 9 * * *"
   workflow_dispatch: {}
+  push:
+    branches: [test/harden]
 
 permissions:
   contents: write   # needed so the workflow can commit the rebuilt HTML back
 
+concurrency:
+  group: update-dashboard
+  cancel-in-progress: false
+
 jobs:
   update-dashboard:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Check out repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
-          python-version: "3.11"
+          python-version: "3.x"
 
       - name: Install dependencies
-        run: pip install requests
+        run: |
+          for i in 1 2 3; do pip install "requests>=2,<3" && break; sleep 30; done
 
-      - name: Fetch latest PlayHQ data
+      - name: Fetch latest PlayHQ data (up to 3 tries)
         env:
           PLAYHQ_API_KEY: ${{ secrets.PLAYHQ_API_KEY }}
           PLAYHQ_TENANT: ${{ secrets.PLAYHQ_TENANT }}
           PLAYHQ_ORG_ID: ${{ secrets.PLAYHQ_ORG_ID }}
-        run: python fetch_playhq_data.py
+        run: |
+          for attempt in 1 2 3; do
+            echo "=== Attempt $attempt ==="
+            if python fetch_playhq_data.py; then
+              exit 0
+            fi
+            # Undo anything a failed attempt half-wrote before trying again.
+            git checkout -- . 2>/dev/null || true
+            if [ "$attempt" -lt 3 ]; then
+              echo "Fetch failed — waiting 5 minutes before trying again."
+              sleep 300
+            fi
+          done
+          echo "PlayHQ fetch failed 3 times — leaving the site as it was."
+          exit 1
 
       - name: Build dashboard HTML
         run: python build_dashboard.py
 
+      - name: Keep the scheduled job alive through quiet months
+        run: |
+          last=$(git log -1 --format=%ct)
+          now=$(date +%s)
+          if [ $(( (now - last) / 86400 )) -ge 30 ]; then
+            mkdir -p .github
+            date -u +"%Y-%m-%dT%H:%M:%SZ" > .github/heartbeat.txt
+            echo "Repo quiet for 30+ days — writing heartbeat."
+          fi
+
       - name: Commit and push if anything changed
-        uses: stefanzweifel/git-auto-commit-action@v5
-        with:
-          commit_message: "Auto-update milestone dashboard [skip ci]"
-          file_pattern: "index.html fixtures.html Bonbeach-CC-Milestone-Dashboard-LIVE.html baseline/player_totals.json baseline/counted_game_ids.json baseline/game_stats.json milestones/milestones_log.json"       
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for f in index.html fixtures.html Bonbeach-CC-Milestone-Dashboard-LIVE.html \
+                   baseline/player_totals.json baseline/counted_game_ids.json baseline/game_stats.json \
+                   milestones/milestones_log.json .github/heartbeat.txt; do
+            if [ -e "$f" ]; then git add -- "$f"; fi
+          done
+          if git diff --cached --quiet; then
+            echo "Nothing changed."
+            exit 0
+          fi
+          git commit -m "Auto-update milestone dashboard [skip ci]"
+          for i in 1 2 3; do
+            git pull --rebase --autostash origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}" && exit 0
+            sleep 20
+          done
+          echo "Couldn't push the update."
+          exit 1
