@@ -9,6 +9,10 @@ on:
     # across the DST changeover — adjust here if you want it pinned exactly.
     - cron: "0 20 * * *"
   workflow_dispatch: {}
+  # TEMPORARY — test run of the game-check fixes on their own branch.
+  # Remove before merging into main.
+  push:
+    branches: [fix/game-check]
 
 permissions:
   contents: write   # needed so the workflow can commit the rebuilt HTML back
