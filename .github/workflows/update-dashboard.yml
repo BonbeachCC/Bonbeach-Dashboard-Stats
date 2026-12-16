@@ -9,10 +9,6 @@ on:
     # across the DST changeover — adjust here if you want it pinned exactly.
     - cron: "0 20 * * *"
   workflow_dispatch: {}
-  # TEMPORARY — one-off run straight after this change goes live. Removed again right after.
-  push:
-    branches: [main]
-    paths: [fetch_playhq_data.py]
 
 permissions:
   contents: write   # needed so the workflow can commit the rebuilt HTML back
