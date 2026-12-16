@@ -9,6 +9,9 @@ on:
     # across the DST changeover — adjust here if you want it pinned exactly.
     - cron: "0 20 * * *"
   workflow_dispatch: {}
+  # TEMPORARY — test run on its own branch. Remove before merging.
+  push:
+    branches: [check/player-games]
 
 permissions:
   contents: write   # needed so the workflow can commit the rebuilt HTML back
@@ -42,4 +45,4 @@ jobs:
         uses: stefanzweifel/git-auto-commit-action@v5
         with:
           commit_message: "Auto-update milestone dashboard [skip ci]"
-          file_pattern: "index.html fixtures.html Bonbeach-CC-Milestone-Dashboard-LIVE.html baseline/player_totals.json baseline/counted_game_ids.json milestones/milestones_log.json"       
+          file_pattern: "index.html fixtures.html Bonbeach-CC-Milestone-Dashboard-LIVE.html baseline/player_totals.json baseline/counted_game_ids.json baseline/game_stats.json milestones/milestones_log.json"       

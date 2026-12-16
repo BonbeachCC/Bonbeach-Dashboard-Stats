@@ -111,6 +111,20 @@ REQUEST_DELAY_SECONDS = 0.25            # be polite to PlayHQ's servers between 
 BASELINE_TOTALS_FILE = "baseline/player_totals.json"
 BASELINE_GAME_IDS_FILE = "baseline/counted_game_ids.json"
 
+# Recount model (from 16 Dec 2026). Career totals = the frozen 25 Aug 2026
+# starting point (START_TOTALS_FILE, never changes) + every Bonbeach game
+# since then, recounted from PlayHQ. Each game's per-player numbers are kept
+# in GAME_STATS_FILE; games in the last GAME_REFRESH_DAYS are re-read every
+# run so later scorecard corrections in PlayHQ flow through (the old model
+# counted each game once, the first time it saw it, and never looked again —
+# which is how players ended up a game or two short of PlayHQ). A player is
+# credited with a match whenever PlayHQ names them in the team, including
+# cancelled/abandoned/forfeited games, the same way PlayHQ's own profiles count.
+START_TOTALS_FILE = "baseline/start_totals.json"
+START_GAME_IDS_FILE = "baseline/start_game_ids.json"
+GAME_STATS_FILE = "baseline/game_stats.json"
+GAME_REFRESH_DAYS = 28
+
 # Permanent, ever-growing log of every milestone ever reached (one entry per
 # player/type/value, added the run it was first crossed). Unlike the baseline
 # files above, this one is NOT a source of truth the pipeline depends on to
@@ -1285,6 +1299,64 @@ def process_game_summary(summary, bonbeach_team_ids, players, game_date=None):
 # Step 6: Full-career-history baseline — load, merge, save
 # =========================================================================
 
+_STAT_FIELDS = ("innings", "not_outs", "runs", "high_score", "high_score_not_out",
+                "hundreds", "fifties", "balls_faced", "wickets", "runs_conceded",
+                "balls_bowled", "best_w", "best_r", "five_wkts", "catches_wk",
+                "catches_nwk", "stumpings", "run_outs", "first_name", "last_name")
+
+
+def game_contributions(summary, bonbeach_team_ids, game_date, game_id, counts_as_match):
+    """One game's per-player numbers, as a compact JSON-safe dict
+    {player_key: {field: value, ...}}. Batting/bowling/fielding come from the
+    innings exactly as before; on top of that, anyone PlayHQ lists in a
+    Bonbeach team for this game is credited with the match even if they never
+    batted, bowled or took the field (and for cancelled/abandoned games, where
+    no one did)."""
+    players = {}
+    process_game_summary(summary, bonbeach_team_ids, players, game_date=game_date)
+    if counts_as_match:
+        for a in (summary or {}).get("appearances", []) or []:
+            if a.get("teamId") not in bonbeach_team_ids:
+                continue
+            first, last = a.get("firstName") or "", a.get("lastName") or ""
+            if not first and not last:
+                continue
+            p = players.setdefault(player_key(last, first), blank_player())
+            if not p["first_name"] and not p["last_name"]:
+                p["first_name"], p["last_name"] = gentle_capitalize(first), gentle_capitalize(last)
+            p["matches_set"].add(game_id)
+            if game_date and (not p["last_played_date"] or game_date > p["last_played_date"]):
+                p["last_played_date"] = game_date
+    out = {}
+    for key, p in players.items():
+        if not p["matches_set"]:
+            continue
+        out[key] = {k: p[k] for k in _STAT_FIELDS if p[k] not in (0, False, "", None)}
+    return out
+
+
+def contributions_as_delta(contribs, game_id, game_date):
+    """Turn one stored game's numbers back into merge_into_baseline's shape."""
+    deltas = {}
+    for key, c in contribs.items():
+        d = blank_player()
+        for k in _STAT_FIELDS:
+            if k in c:
+                d[k] = c[k]
+        d["matches_set"] = {game_id}
+        d["last_played_date"] = game_date
+        deltas[key] = d
+    return deltas
+
+
+def load_json_file(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+
 def blank_baseline_entry():
     return {
         "first_name": "", "last_name": "",
@@ -1649,8 +1721,20 @@ def main():
     # existed, so every already-counted game's summary needs fetching ONCE more to
     # find out. After this run finishes, baseline_totals["_meta"] records that it's
     # done, so every future run only pays for summaries on brand-new games as usual.
-    meta = baseline_totals.get("_meta") or {}
-    needs_last_played_backfill = not meta.get("last_played_backfilled")
+    start_totals = load_json_file(START_TOTALS_FILE, None)
+    if start_totals is None:
+        print(f"ERROR: {START_TOTALS_FILE} is missing — it's the club's frozen 25 Aug 2026 starting point and must be committed.")
+        sys.exit(1)
+    start_game_ids = set(load_json_file(START_GAME_IDS_FILE, []))
+    game_stats = load_json_file(GAME_STATS_FILE, {})
+    refresh_from = (datetime.strptime(run_date, "%Y-%m-%d") - timedelta(days=GAME_REFRESH_DAYS)).strftime("%Y-%m-%d")
+    stats_seen = set()
+    print(f"Recount: {len(game_stats)} games since the 25 Aug 2026 starting point on file; "
+          f"games from {refresh_from} on are re-read from PlayHQ every run.")
+
+    # The one-time last-played backfill already ran (Nov 2026) and its dates
+    # are baked into start_totals; the recount below keeps them current.
+    needs_last_played_backfill = False
     backfill_players = {}  # date-only info for already-counted games, this run
     if needs_last_played_backfill:
         print("\nRunning one-time backfill: fetching every already-counted game's summary "
@@ -1718,6 +1802,28 @@ def main():
                     print(f"    WARNING: couldn't build game check for {game_id}: {e}")
 
                 g_date, _ = _match_start_date_time(g)
+
+                # Player stats: every game since the starting point, recounted.
+                g_status = str(g.get("status") or "").upper()
+                counts = g_status == "FINAL" or (no_result_label(g_status) and g_date and g_date <= run_date)
+                if counts and game_id not in start_game_ids and game_id not in stats_seen:
+                    stats_seen.add(game_id)
+                    stored = game_stats.get(game_id)
+                    if (stored is None or stored.get("status") != g_status
+                            or (g_date or "") >= refresh_from):
+                        summary = get_game_summary(game_id)
+                        time.sleep(REQUEST_DELAY_SECONDS)
+                        if summary:
+                            game_stats[game_id] = {
+                                "date": g_date,
+                                "status": g_status,
+                                "players": game_contributions(summary, bonbeach_team_ids, g_date, game_id, True),
+                            }
+                            games_new_ids.add(game_id)
+                            games_processed += 1
+                            if games_processed % 25 == 0:
+                                print(f"      ...{games_processed} games read so far")
+
                 if (g.get("status") != "FINAL" and no_result_label(g.get("status"))
                         and g_date and g_date <= run_date):
                     # Abandoned / washed out / cancelled / forfeited and already
@@ -1757,29 +1863,6 @@ def main():
                     match_result["_season_id"] = season_id  # internal only — stripped before writing out
                     all_results.append(match_result)
 
-                game_date, _ = _match_start_date_time(g)  # no API call — same game dict already in hand
-
-                if game_id in counted_game_ids:
-                    # Already folded into the baseline's stat totals on a previous run —
-                    # no need to re-aggregate. But on the ONE-TIME backfill run, still
-                    # fetch the summary just to find out who played and when, so
-                    # last_played_date exists for players whose most recent game was
-                    # already counted before this feature existed.
-                    if needs_last_played_backfill:
-                        summary = get_game_summary(game_id)
-                        time.sleep(REQUEST_DELAY_SECONDS)
-                        if summary:
-                            process_game_summary(summary, bonbeach_team_ids, backfill_players, game_date=game_date)
-                    continue
-
-                summary = get_game_summary(game_id)
-                time.sleep(REQUEST_DELAY_SECONDS)
-                if summary:
-                    process_game_summary(summary, bonbeach_team_ids, players, game_date=game_date)
-                    games_new_ids.add(game_id)
-                    games_processed += 1
-                    if games_processed % 25 == 0:
-                        print(f"      ...{games_processed} new games processed so far")
 
         # Ladders: only worth fetching for the CURRENT season (this season
         # just turned out to have upcoming fixtures) — no point pulling
@@ -1794,38 +1877,35 @@ def main():
                 if ladder:
                     all_ladders.append(ladder)
 
-    print(f"\nNew Bonbeach games this run: {games_processed}")
-    print(f"Players with new activity this run: {len(players)}")
+    print(f"\nGames read from PlayHQ this run: {games_processed}")
 
-    # Snapshot each active player's stats as they stood BEFORE this run's new
-    # games get folded in, so we can tell exactly which milestones (if any)
-    # they crossed as a result of today's games. Must happen before
-    # merge_into_baseline() mutates baseline_totals in place.
+    # Rebuild every career total from scratch: the frozen starting point plus
+    # every game since, oldest first. Compared against last run's totals
+    # (baseline_totals, as loaded) to spot milestones crossed this run.
+    import copy
+    totals = copy.deepcopy(start_totals)
+    for gid, gs in sorted(game_stats.items(), key=lambda kv: kv[1].get("date") or ""):
+        if gid in start_game_ids:
+            continue
+        totals = merge_into_baseline(totals, contributions_as_delta(gs.get("players") or {}, gid, gs.get("date")))
+
     pre_stats = {}
-    for key in players.keys():
-        b = baseline_totals.get(key, {})
+    for key, b in baseline_totals.items():
+        if key == "_meta":
+            continue
         pre_stats[key] = {
             "matches": b.get("matches", 0),
             "runs": b.get("runs", 0),
             "wickets": b.get("wickets", 0),
             "catches": b.get("catches_wk", 0) + b.get("catches_nwk", 0),
         }
+    changed = [k for k, t in totals.items() if k != "_meta" and t.get("matches") != (baseline_totals.get(k) or {}).get("matches")]
+    print(f"Players whose match count changed this run: {len(changed)}")
+    for k in sorted(changed)[:40]:
+        print(f"  {k}: {(baseline_totals.get(k) or {}).get('matches', 0)} -> {totals[k].get('matches')}")
 
-    if needs_last_played_backfill:
-        # Fold in the just-discovered last-played dates for players whose most
-        # recent game was already counted before this feature existed — date
-        # only, never touching their already-correct stat totals.
-        for key, delta in backfill_players.items():
-            b = baseline_totals.setdefault(key, blank_baseline_entry())
-            d_last_played = delta.get("last_played_date")
-            if d_last_played and (not b.get("last_played_date") or d_last_played > b["last_played_date"]):
-                b["last_played_date"] = d_last_played
-        baseline_totals["_meta"] = {"last_played_backfilled": True, "backfilled_on": run_date}
-        print(f"\nOne-time backfill: recorded last-played dates for {len(backfill_players)} "
-              f"players from already-counted games. This won't run again.")
-
-    baseline_totals = merge_into_baseline(baseline_totals, players)
-    counted_game_ids |= games_new_ids
+    baseline_totals = totals
+    counted_game_ids = set(start_game_ids) | set(game_stats.keys())
 
     output = finalize(baseline_totals)
     output = apply_milestones(output)
@@ -1935,6 +2015,8 @@ def main():
 
     save_baseline_totals(baseline_totals)
     save_counted_game_ids(counted_game_ids)
+    with open(GAME_STATS_FILE, "w", encoding="utf-8") as f:
+        json.dump(game_stats, f, indent=None, sort_keys=True)
     save_milestones_log(milestones_log)
 
     print(f"\nDone! Wrote {len(output)} players (full career history) to {OUTPUT_FILE}")
