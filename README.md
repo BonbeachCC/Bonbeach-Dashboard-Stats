@@ -86,3 +86,28 @@ errors out partway through:
 
 **Reminder:** `fetch_playhq_data.py` contains your club's API credentials near the
 top of the file. Don't share this file publicly (forums, GitHub, etc).
+
+## If the site ever stops updating
+
+The site rebuilds itself from PlayHQ twice a day (about 6:20am and 8:45pm
+Melbourne time in summer) via **Actions → Update Bonbeach Milestone Dashboard**.
+Nothing needs doing day to day. If the "Updated" date on the site stops moving:
+
+1. Open the repo's **Actions** tab and look at the latest run. A red ❌ means
+   it failed; GitHub also emails the repo owner when that happens.
+2. Press **Run workflow** on that page to try again by hand.
+3. If it keeps failing with "No seasons found" or "returned no Bonbeach games",
+   the PlayHQ API key has most likely expired or been changed. Get a new key
+   from PlayHQ and update it under **Settings → Secrets and variables →
+   Actions → PLAYHQ_API_KEY**. The site keeps showing its last good data until
+   then — it never goes blank.
+4. If the Actions tab says scheduled runs were disabled, press
+   **Enable workflow**. (A heartbeat commit every 30 quiet days should stop
+   this from happening, even over winter.)
+
+How player numbers work: career totals up to 25 Aug 2026 come from the club's
+export (`baseline/start_totals.json`, never edited). Every game since then is
+recounted from PlayHQ on each run (`baseline/game_stats.json`), counting every
+game a player is named in, including cancelled and abandoned games, the same
+way PlayHQ's own player profiles do. Games from the last 4 weeks are re-read
+every run so scorecard corrections in PlayHQ flow through automatically.
