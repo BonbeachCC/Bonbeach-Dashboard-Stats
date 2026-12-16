@@ -1,0 +1,24 @@
+name: TEMPORARY player games check
+on:
+  push:
+    branches: [check/player-games]
+permissions:
+  contents: write
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install requests
+      - env:
+          PLAYHQ_API_KEY: ${{ secrets.PLAYHQ_API_KEY }}
+          PLAYHQ_TENANT: ${{ secrets.PLAYHQ_TENANT }}
+          PLAYHQ_ORG_ID: ${{ secrets.PLAYHQ_ORG_ID }}
+        run: python player_check.py
+      - uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: "Player check output [skip ci]"
+          file_pattern: "diagnostics/player_check.json"
